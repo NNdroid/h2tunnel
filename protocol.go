@@ -568,7 +568,9 @@ func readUDPCapsule(r io.Reader, payloadBuf []byte) (int, error) {
 			}
 		}
 		if s.lr.N > 0 {
-			io.Copy(io.Discard, &s.lr)
+			if err := discardN(r, int(s.lr.N)); err != nil {
+				return 0, err
+			}
 		}
 	}
 }
@@ -586,6 +588,19 @@ func writeUDPPacket(w io.Writer, p []byte, padding paddingPolicy) error {
 	bufPtr := udpBufPool.Get().(*[]byte)
 	buf := *bufPtr
 	defer udpBufPool.Put(bufPtr)
+
+	if totalLen > len(buf) {
+		var hdr [4]byte
+		binary.BigEndian.PutUint16(hdr[0:2], uint16(len(p)))
+		binary.BigEndian.PutUint16(hdr[2:4], uint16(padLen))
+		if err := writeAll(w, hdr[:]); err != nil {
+			return err
+		}
+		if err := writeAll(w, p); err != nil {
+			return err
+		}
+		return writePadding(w, padLen)
+	}
 
 	// Assemble the header.
 	binary.BigEndian.PutUint16(buf[0:2], uint16(len(p)))
@@ -619,7 +634,7 @@ func readUDPPacket(r io.Reader, payloadBuf []byte) (int, error) {
 	}
 
 	if padLen > 0 {
-		if _, err := io.CopyN(io.Discard, r, int64(padLen)); err != nil {
+		if err := discardN(r, int(padLen)); err != nil {
 			return 0, err
 		}
 	}

@@ -364,6 +364,7 @@ func serveResumeDataPlane(sess *tunnelSession, up io.Reader, writer *resumeSessi
 		if errors.Is(err, errResumeEndFrame) {
 			lgDebugf(sess.lg(), "[%s] resume END frame received", sessionID)
 			sess.touch()
+			sess.closeTargetWrite()
 			return
 		}
 		if err != nil {
@@ -379,6 +380,7 @@ func serveResumeDataPlane(sess *tunnelSession, up io.Reader, writer *resumeSessi
 				}
 				continue
 			case resumeFrameData:
+				n = coalesceBufferedDataFrames(frameReader, payloadBuf, seq, n)
 			default:
 				lgWarnf(sess.lg(), "[%s] ⚠️ resume uplink got a non-data frame 0x%02x", sessionID, typ)
 				return
@@ -426,6 +428,8 @@ func doServerHandshakeAck(up io.Reader, writer *resumeSessionWriter, timeoutMs i
 		typ, _, n, err := readFrame(up, *payloadBufPtr)
 		done <- readResult{typ, n, err}
 	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
 	case res := <-done:
 		if res.err != nil {
@@ -436,7 +440,7 @@ func doServerHandshakeAck(up io.Reader, writer *resumeSessionWriter, timeoutMs i
 			lgWarnf(lg, "[%s] ❌ first frame was not HANDSHAKE (0x%02x), handshake failed", sessionID, res.typ)
 			return false
 		}
-	case <-time.After(timeout):
+	case <-timer.C:
 		lgWarnf(lg, "[%s] ❌ HANDSHAKE timeout (%v)", sessionID, timeout)
 		return false
 	}
@@ -453,33 +457,52 @@ func serveBackupKeepaliveOnly(up io.Reader, writer *resumeSessionWriter, params 
 	if keepaliveTimeout <= 0 {
 		keepaliveTimeout = 45 * time.Second
 	}
-	for {
-		type readResult struct {
-			typ byte
-			err error
-		}
-		done := make(chan readResult, 1)
-		// The goroutine owns the pooled buffer: on a keepalive timeout this read
-		// may still be in flight while the next iteration spawns another, so
-		// each iteration gets its own and the goroutine returns it.
+	type readResult struct {
+		typ byte
+		err error
+	}
+	frames := make(chan readResult, 1)
+	stopRead := make(chan struct{})
+	defer close(stopRead)
+	go func() {
 		payloadBufPtr := getFrameBuf()
-		go func() {
-			defer putFrameBuf(payloadBufPtr)
-			typ, _, _, err := readFrame(up, *payloadBufPtr)
-			done <- readResult{typ, err}
-		}()
+		defer putFrameBuf(payloadBufPtr)
+		buf := *payloadBufPtr
+		for {
+			typ, _, _, err := readFrame(up, buf)
+			select {
+			case frames <- readResult{typ, err}:
+			case <-stopRead:
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	timer := time.NewTimer(keepaliveTimeout)
+	defer timer.Stop()
+	for {
 		select {
-		case res := <-done:
+		case res := <-frames:
 			if res.err != nil {
 				lgDebugf(lg, "[%s] backup lane stream ended: %v", sessionID, res.err)
 				return
 			}
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(keepaliveTimeout)
 			if res.typ == resumeFrameKeepalive {
 				if err := writer.writeControl(resumeFrameKeepaliveAck, nil); err != nil {
 					return
 				}
 			}
-		case <-time.After(keepaliveTimeout):
+		case <-timer.C:
 			lgWarnf(lg, "[%s] ⚠️ backup lane KEEPALIVE timeout, marked dead", sessionID)
 			return
 		}

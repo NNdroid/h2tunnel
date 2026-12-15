@@ -41,6 +41,7 @@ type udpSession struct {
 	sessionID  string
 	cfg        clientConfig
 	reqUrl     string
+	mgr        *connectionManager
 	httpClient *http.Client
 	localConn  *net.UDPConn
 	clientAddr *net.UDPAddr
@@ -147,24 +148,53 @@ func (s *udpSession) run() {
 			}
 			return
 		}
+		prevClient := s.httpClient
 		s.readyAt = time.Time{}
-		err := s.runOneStream()
+		var err error
+		if s.httpClient != nil {
+			err = s.runOneStream()
+		} else {
+			err = errWaitClientTransient
+		}
 		if !s.readyAt.IsZero() && time.Since(s.readyAt) >= resumeStableInterval {
 			attempt = 1
 		}
 		if err == nil {
 			return // normal end (peer closed)
 		}
-		finalErr = err
-		// Match TCP: fatal authentication/policy/version errors stop even with
-		// AutoRedial, while transient outages may recover indefinitely.
-		if isFatalTunnelError(err) || (!s.cfg.AutoRedial && isPermanentTunnelError(err)) {
-			return
+		forced := errors.Is(err, errForcedReconnect)
+		if !forced && !errors.Is(err, errWaitClientTransient) {
+			finalErr = err
+			// Match TCP: fatal authentication/policy/version errors stop even with
+			// AutoRedial, while transient outages may recover indefinitely.
+			if isFatalTunnelError(err) || (!s.cfg.AutoRedial && isPermanentTunnelError(err)) {
+				return
+			}
 		}
 		if s.isDone() {
 			return
 		}
-		delay := resumeRetryDelay(attempt)
+		if s.mgr != nil {
+			nextClient, waitErr := waitClientForRedial(s.context(), s.mgr, networkUDP, s.cfg.AutoRedial)
+			if waitErr != nil {
+				if !errors.Is(waitErr, errWaitClientTransient) {
+					finalErr = waitErr
+					return
+				}
+				s.httpClient = nil
+			} else {
+				s.httpClient = nextClient
+			}
+		}
+		if forced {
+			attempt = 1
+		}
+		switched := s.mgr != nil && s.httpClient != nil && s.httpClient != prevClient
+		skipBackoff := forced || (switched && attempt == 1)
+		delay := time.Duration(0)
+		if !skipBackoff {
+			delay = resumeRetryDelay(attempt)
+		}
 		lgInfof(s.cfg.lg(), "[UDP-Resume:%s] 🔁 stream break, redial #%d (same-session resume), waiting %v: %v",
 			s.sessionID, attempt, delay, err)
 		if s.cfg.events != nil {
@@ -181,13 +211,15 @@ func (s *udpSession) run() {
 		if s.cfg.stats != nil {
 			s.cfg.stats.ResumeReconnects.Add(1)
 		}
-		select {
-		case <-s.done:
-			return
-		case <-s.context().Done():
-			finalErr = s.context().Err()
-			return
-		case <-time.After(delay):
+		if delay > 0 {
+			select {
+			case <-s.done:
+				return
+			case <-s.context().Done():
+				finalErr = s.context().Err()
+				return
+			case <-time.After(delay):
+			}
 		}
 
 		// Redial-exhaustion handling: AutoRedial matches the TCP side (infinite revival).
@@ -252,12 +284,13 @@ func (s *udpSession) enqueueContext(ctx context.Context, pkt []byte) error {
 // runOneStream opens one HTTP stream and resumes over it. Returns nil on a normal end;
 // returns err on a stream break (should redial).
 func (s *udpSession) runOneStream() error {
-	pr, pw := io.Pipe()
+	pr, pw := newStreamPipe()
 	ctx, cancel := context.WithCancel(s.context())
 	defer cancel()
 	// The uplink goroutine also closes pw (idempotent); this defensive close releases
 	// the pipe writer on every early-return path.
 	defer pw.Close()
+	defer pr.Close()
 
 	// RedialBudget bounds only the stream-open phase; the timer stops at ready, so
 	// established streams are unaffected (matching the TCP/WT side).
@@ -272,11 +305,13 @@ func (s *udpSession) runOneStream() error {
 	}
 
 	// A force signal cancels this stream's ctx, interrupting the reader to trigger a redial (the server's UDP socket is preserved).
+	var forced atomic.Bool
 	go func() {
 		select {
 		case <-s.done:
 			cancel()
 		case <-s.force:
+			forced.Store(true)
 			lgDebugf(s.cfg.lg(), "[UDP-Resume:%s] 🔌 force pulse: interrupting the current stream and redialing immediately (server UDP socket preserved)", s.sessionID)
 			cancel()
 		case <-ctx.Done():
@@ -372,6 +407,9 @@ func (s *udpSession) runOneStream() error {
 	}()
 
 	wg.Wait()
+	if forced.Load() && !s.isDone() {
+		return errForcedReconnect
+	}
 	return errors.New("stream closed") // stream ended -> trigger a redial
 }
 

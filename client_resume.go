@@ -33,6 +33,36 @@ const (
 	resumeStableInterval = 30 * time.Second
 )
 
+var (
+	errForcedReconnect     = errors.New("h2tunnel: forced reconnect")
+	errWaitClientTransient = errors.New("h2tunnel: transport lane temporarily unavailable")
+)
+
+func waitClientForRedial(ctx context.Context, mgr *connectionManager, typ string, autoRedial bool) (*http.Client, error) {
+	if mgr == nil {
+		return nil, nil
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, pickClientTimeout)
+	defer cancel()
+	c, err := mgr.WaitClient(waitCtx, typ)
+	if err == nil && c != nil {
+		return c, nil
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if errors.Is(err, net.ErrClosed) || isFatalTunnelError(err) {
+		return nil, err
+	}
+	if autoRedial {
+		return nil, errWaitClientTransient
+	}
+	if err == nil {
+		err = errors.New("h2tunnel: no ready transport connection")
+	}
+	return nil, err
+}
+
 func resumeRetryDelay(attempt int) time.Duration {
 	if attempt < 1 {
 		attempt = 1
@@ -99,15 +129,23 @@ func executeResumableTunnelContext(ctx context.Context, sessionID string, localC
 	// phase, timer stopped at ready); here we only handle the redial cadence.
 
 	for attempt := 1; ; attempt++ {
+		prevClient := httpClient
 		var readyAt time.Time
-		ok, err := runResumeAttemptContext(ctx, sessID, &serverUplink, &clientDownlink, localConn, ringBuf, reqUrl, cfg, httpClient, func() { readyAt = time.Now(); notifyReady(nil) }, force)
+		var ok bool
+		var err error
+		if httpClient != nil {
+			ok, err = runResumeAttemptContext(ctx, sessID, &serverUplink, &clientDownlink, localConn, ringBuf, reqUrl, cfg, httpClient, func() { readyAt = time.Now(); notifyReady(nil) }, force)
+		} else {
+			err = errWaitClientTransient
+		}
 		if !readyAt.IsZero() && time.Since(readyAt) >= resumeStableInterval {
 			attempt = 1
 		}
 		if ok {
 			return nil // normal end (EOF / peer closed)
 		}
-		if err != nil {
+		forced := errors.Is(err, errForcedReconnect)
+		if err != nil && !forced && !errors.Is(err, errWaitClientTransient) {
 			// Fail-fast on fatal (never-recoverable) errors regardless of AutoRedial:
 			// bad credentials / policy rejection / protocol version mismatch are
 			// configuration problems, not transient network blips, so redialing
@@ -120,20 +158,36 @@ func executeResumableTunnelContext(ctx context.Context, sessionID string, localC
 			}
 			lgWarnf(cfg.lg(), "[Resume] ❌ session unrecoverable: %v", err)
 		}
+		if ctx.Err() != nil {
+			notifyReady(ctx.Err())
+			return ctx.Err()
+		}
 		// Stream break: re-fetch the primary-lane client before each redial (use the new transport if primary switched)
 		if mgr != nil {
-			httpClient = mgr.PickClient("tcp")
-			if httpClient == nil {
-				err := errors.New("h2tunnel: no ready transport connection")
-				notifyReady(err)
-				return err
+			nextClient, waitErr := waitClientForRedial(ctx, mgr, networkTCP, cfg.AutoRedial)
+			if waitErr != nil {
+				if !errors.Is(waitErr, errWaitClientTransient) {
+					notifyReady(waitErr)
+					return waitErr
+				}
+				httpClient = nil
+			} else {
+				httpClient = nextClient
 			}
 		}
-		// try to recover after backoff (same session id, same serverUplink)
-		// Add up to +100% jitter so synchronized tunnels (a fleet coming back
-		// from the same outage) don't reconnect in lockstep and avalanche the
-		// server.
-		delay := resumeRetryDelay(attempt)
+		if forced {
+			attempt = 1
+		}
+		switched := mgr != nil && httpClient != nil && httpClient != prevClient
+		skipBackoff := forced || (switched && attempt == 1)
+		delay := time.Duration(0)
+		if !skipBackoff {
+			// try to recover after backoff (same session id, same serverUplink)
+			// Add up to +100% jitter so synchronized tunnels (a fleet coming back
+			// from the same outage) don't reconnect in lockstep and avalanche the
+			// server.
+			delay = resumeRetryDelay(attempt)
+		}
 		lgInfof(cfg.lg(), "[Resume] 🔁 redial #%d (same-session resume), waiting %v", attempt, delay)
 		if cfg.events != nil {
 			cfg.events.dispatch(ClientEvent{
@@ -148,11 +202,13 @@ func executeResumableTunnelContext(ctx context.Context, sessionID string, localC
 		if cfg.stats != nil {
 			cfg.stats.ResumeReconnects.Add(1)
 		}
-		select {
-		case <-ctx.Done():
-			notifyReady(ctx.Err())
-			return ctx.Err()
-		case <-time.After(delay):
+		if delay > 0 {
+			select {
+			case <-ctx.Done():
+				notifyReady(ctx.Err())
+				return ctx.Err()
+			case <-time.After(delay):
+			}
 		}
 
 		// Redial-exhaustion handling: with AutoRedial reset the counter for another round (infinite revival,
@@ -323,13 +379,14 @@ func runResumeAttemptContext(parent context.Context, sessID string, serverUplink
 	reqUrl string, cfg clientConfig, httpClient *http.Client, onReady func(),
 	force <-chan struct{},
 ) (bool, error) {
-	pr, pw := io.Pipe()
+	pr, pw := newStreamPipe()
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	// The send goroutine also closes pw (idempotent); this defensive close releases
 	// the pipe writer on every early-return path so the request-body reader (inside
 	// the http client) never blocks on pr.Read() after a failed attempt.
 	defer pw.Close()
+	defer pr.Close()
 
 	// RedialBudget bounds only the connect+handshake phase; the timer stops at ready
 	// (layer-B confirmation), so established streams are unaffected (otherwise a healthy
@@ -362,9 +419,11 @@ func runResumeAttemptContext(parent context.Context, sessID string, serverUplink
 	defer endAttempt()
 	// clear any stale read deadline left by the previous round, back to "wait forever".
 	_ = localConn.SetReadDeadline(time.Time{})
+	var forced atomic.Bool
 	go func() {
 		select {
 		case <-force:
+			forced.Store(true)
 			cancel()
 		case <-ctx.Done():
 		}
@@ -496,6 +555,9 @@ func runResumeAttemptContext(parent context.Context, sessID string, serverUplink
 	// TunnelDeathDataGap instead.
 	if errors.Is(sendErr, errGap) || errors.Is(recvErr, errGap) {
 		return false, errGap
+	}
+	if forced.Load() && parent.Err() == nil {
+		return false, errForcedReconnect
 	}
 	if ctx.Err() != nil {
 		return false, ctx.Err()
@@ -646,6 +708,7 @@ func resumeRecvLoop(body io.Reader, localConn net.Conn, clientDownlink *uint64, 
 			*clientDownlink = expected
 			return errGap
 		}
+		n = coalesceBufferedDataFrames(frameReader, payloadBuf, seq, n)
 		// localConn may return a partial write: it is a net.Pipe end in tests
 		// and the app's own conn in production, and neither contract promises a
 		// full write. Advancing the watermark by the frame length anyway would

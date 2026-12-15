@@ -293,6 +293,7 @@ func (c *Client) startTransport() {
 		err = nil
 	} else {
 		mgr = newConnectionManager(c.cfg.connectionPolicy, c.cfg, c.reqURL, nil, "API")
+		mgr.masquePinned = c.masquePinned
 		mgr.SetClientFactory(c.newHTTPClient)
 		c.mu.Lock()
 		if c.closing || c.closed {
@@ -702,6 +703,7 @@ func (c *Client) DialPacketContext(ctx context.Context, network, target string) 
 		return nil, err
 	}
 	session := newUDPSession(newClientSessionID(), dialCfg, c.reqURL, httpClient, nil, nil)
+	session.mgr = mgr
 	session.ctx = sessionCtx
 	session.force = managed.force
 	session.deliver = packet.deliver
@@ -761,6 +763,7 @@ func (c *Client) dialPacketWT(ctx context.Context, dialCfg clientConfig, packet 
 	}
 	session, err := mgr.GetSession(ctx)
 	if err != nil {
+		_ = mgr.Close()
 		return err
 	}
 	// The first stream is opened synchronously, preserving DialPacketContext's ready
@@ -773,6 +776,7 @@ func (c *Client) dialPacketWT(ctx context.Context, dialCfg clientConfig, packet 
 	stream, err := session.OpenStreamSync(dialCtx)
 	dialCancel()
 	if err != nil {
+		_ = mgr.Close()
 		return err
 	}
 
@@ -783,6 +787,7 @@ func (c *Client) dialPacketWT(ctx context.Context, dialCfg clientConfig, packet 
 	packet.attachWTTunnel(upstream, done, closeFunc(stop))
 
 	go func() {
+		defer mgr.Close()
 		err := runWTUDPDatagramLoop(ctx, dialCfg, mgr, packet, session, stream, upstream, done, force)
 		if err == nil || ctx.Err() != nil {
 			packet.fail(net.ErrClosed)

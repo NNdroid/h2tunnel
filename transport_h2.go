@@ -135,13 +135,16 @@ func handleH2StreamResumeServer(w http.ResponseWriter, r *http.Request, sessionI
 			flusher.Flush()
 		}
 
+		up := getFrameReader(r.Body)
+		defer putFrameReader(up)
+
 		// Complete the layer-B handshake first (prove liveness), then do only KEEPALIVE liveness.
 		if !datagram {
-			if !doServerHandshakeAck(r.Body, writer, params.handshakeAckMs, sessionID, sessions.lg()) {
+			if !doServerHandshakeAck(up, writer, params.handshakeAckMs, sessionID, sessions.lg()) {
 				return
 			}
 		}
-		serveBackupKeepaliveOnly(r.Body, writer, params, sessionID, sessions.lg())
+		serveBackupKeepaliveOnly(up, writer, params, sessionID, sessions.lg())
 		return
 	}
 

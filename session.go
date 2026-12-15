@@ -96,6 +96,7 @@ func warnSessionIdleBelowHeartbeat(lg *slog.Logger, idleTimeout time.Duration) {
 type tunnelSession struct {
 	id        string
 	createdAt time.Time
+	table     *sessionTable
 	// lastSeen is the last-activity timestamp (unix nano) used by the idle reaper.
 	// Stored atomically so the per-packet hot paths (downlinkPump, acceptUplinkSeq)
 	// can update it without taking s.mu, and so the reaper can read it lock-free.
@@ -621,6 +622,7 @@ func (s *tunnelSession) armUplinkFlushLocked() {
 // (white-box fixture without the constructor-built channel) means the consumer
 // runs for the process lifetime, which is what those fixtures want anyway.
 func (s *tunnelSession) uplinkFlushLoop(stop <-chan struct{}) {
+	defer s.uplinkFlushTimer.Stop()
 	for {
 		select {
 		case <-stop:
@@ -659,6 +661,24 @@ func (s *tunnelSession) flushExpiredUplinkLocked() {
 		return
 	}
 	_ = s.flushUplinkLocked(conn)
+}
+
+// closeTargetWrite flushes any pending uplink batch and half-closes the
+// target connection's write side (TCP FIN) when the client sends END.
+func (s *tunnelSession) closeTargetWrite() {
+	_ = s.flushPendingUplink()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	s.mu.Lock()
+	conn := s.targetConn
+	closed := s.closed
+	s.mu.Unlock()
+	if closed || conn == nil {
+		return
+	}
+	if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+	}
 }
 
 // flushPendingUplink drains the batch buffer if one exists. It is a no-op in
@@ -862,6 +882,7 @@ func (t *sessionTable) getOrCreateBound(id string, binding sessionBinding, dialT
 		pauseDetachedRead: t.pauseDetachedRead && !datagram,
 		logger:            t.logger,
 		id:                id,
+		table:             t,
 		createdAt:         time.Now(),
 		network:           binding.network,
 		events:            t.events,
@@ -987,12 +1008,25 @@ func (t *sessionTable) removeLocked(id string) *tunnelSession {
 	return s
 }
 
-// close closes targetConn and marks the session closed.
+func (t *sessionTable) removeIfSame(s *tunnelSession) {
+	if t == nil || s == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.sessions[s.id] == s {
+		t.deleteSessionLocked(s.id)
+	}
+}
+
+// close closes targetConn, marks the session closed, and removes it from the
+// table so capacity is reclaimed immediately rather than waiting for reapIdle.
 func (s *tunnelSession) close() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	justClosed := false
 	if !s.closed {
 		s.closed = true
+		justClosed = true
 		s.signalWriterChangedLocked()
 		// Stop the tail-flush consumer: production sessions always carry the
 		// constructor-built channel; white-box fixtures may not have one.
@@ -1000,11 +1034,32 @@ func (s *tunnelSession) close() {
 			close(s.uplinkFlushStop)
 		}
 	}
+	table := s.table
+	events := s.events
+	id := s.id
+	network := s.network
+	target := s.binding.target
+	principal := s.binding.principalID
 	s.targetCloseOnce.Do(func() {
 		if s.targetConn != nil {
 			_ = s.targetConn.Close()
 		}
 	})
+	s.mu.Unlock()
+	if justClosed {
+		if table != nil {
+			table.removeIfSame(s)
+		}
+		if events != nil {
+			events.dispatch(ServerEvent{
+				Kind:      ServerEventSessionClosed,
+				SessionID: id,
+				Target:    target,
+				Network:   Network(network),
+				Principal: Principal{ID: principal},
+			})
+		}
+	}
 }
 
 // touch records last activity (lock-free: uses an atomic timestamp so the
@@ -1267,11 +1322,15 @@ func (t *sessionTable) len() int {
 // closeAll closes every session in the table (called on Server.Close/Shutdown).
 func (t *sessionTable) closeAll() {
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	t.closed = true
+	toClose := make([]*tunnelSession, 0, len(t.sessions))
 	for _, s := range t.sessions {
-		s.close()
+		toClose = append(toClose, s)
 	}
 	t.sessions = make(map[string]*tunnelSession)
 	t.perPrincipal = make(map[string]int)
+	t.mu.Unlock()
+	for _, s := range toClose {
+		s.close()
+	}
 }

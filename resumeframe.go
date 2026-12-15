@@ -1,6 +1,7 @@
 package h2tunnel
 
 import (
+	"bufio"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -219,8 +220,9 @@ func writeResumeFrame(w io.Writer, seq uint64, data []byte, padLen int) error {
 }
 
 // writeResumeDataFrames writes p as one frame when shaping is disabled. When
-// enabled it splits p inside the codec, so live traffic and replay traffic use
-// the same record-size invariant. The returned byte count follows io.Writer
+// enabled it splits p inside the codec, packing consecutive shaped frames into
+// one pooled write buffer to avoid per-record Write/pipe hops while keeping the
+// exact wire record boundaries. The returned byte count follows io.Writer
 // partial-write semantics and counts payload bytes, never padding bytes.
 func writeResumeDataFrames(w io.Writer, seq uint64, p []byte, policy paddingPolicy) (int, error) {
 	if !policy.enabled() {
@@ -229,15 +231,63 @@ func writeResumeDataFrames(w io.Writer, seq uint64, p []byte, policy paddingPoli
 		}
 		return len(p), nil
 	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	bufPtr := paddingWritePool.Get().(*[]byte)
+	buf := *bufPtr
+	defer paddingWritePool.Put(bufPtr)
+
 	written := 0
+	pendingBytes := 0
+	off := 0
 	for len(p) > 0 {
 		chunkLen, padLen := policy.dataChunk(len(p), resumeHeaderLen)
-		if err := writeResumeFrame(w, seq, p[:chunkLen], padLen); err != nil {
-			return written, err
+		frameLen := resumeHeaderLen + chunkLen + padLen
+		if frameLen > len(buf) {
+			if off > 0 {
+				if err := writeAll(w, buf[:off]); err != nil {
+					return written, err
+				}
+				written += pendingBytes
+				pendingBytes = 0
+				off = 0
+			}
+			if err := writeResumeFrame(w, seq, p[:chunkLen], padLen); err != nil {
+				return written, err
+			}
+			written += chunkLen
+			seq += uint64(chunkLen)
+			p = p[chunkLen:]
+			continue
 		}
-		written += chunkLen
+		if off+frameLen > len(buf) {
+			if err := writeAll(w, buf[:off]); err != nil {
+				return written, err
+			}
+			written += pendingBytes
+			pendingBytes = 0
+			off = 0
+		}
+		buf[off] = resumeFrameData
+		buf[off+1] = resumeProtoVersion
+		binary.BigEndian.PutUint32(buf[off+2:off+6], uint32(chunkLen))
+		binary.BigEndian.PutUint16(buf[off+6:off+8], uint16(padLen))
+		binary.BigEndian.PutUint64(buf[off+8:off+16], seq)
+		copy(buf[off+16:], p[:chunkLen])
+		if padLen > 0 {
+			fillPadding(buf[off+16+chunkLen : off+frameLen])
+		}
+		off += frameLen
+		pendingBytes += chunkLen
 		seq += uint64(chunkLen)
 		p = p[chunkLen:]
+	}
+	if off > 0 {
+		if err := writeAll(w, buf[:off]); err != nil {
+			return written, err
+		}
+		written += pendingBytes
 	}
 	return written, nil
 }
@@ -253,6 +303,77 @@ func writeResumeErrorFrame(w io.Writer, code resumeErrorCode, policy paddingPoli
 	return writeFrame(w, resumeFrameError, 0, data, policy.paddingFor(resumeHeaderLen+len(data)))
 }
 
+// discardN skips n bytes from r without touching caller-owned payload buffers.
+// When r is a *bufio.Reader it discards directly from the read-ahead buffer with
+// zero allocations; otherwise it borrows a scratch buffer from frameBufPool.
+func discardN(r io.Reader, n int) error {
+	if n <= 0 {
+		return nil
+	}
+	if br, ok := r.(*bufio.Reader); ok {
+		_, err := br.Discard(n)
+		return err
+	}
+	bufPtr := getFrameBuf()
+	scratch := *bufPtr
+	defer putFrameBuf(bufPtr)
+	for n > 0 {
+		chunk := n
+		if chunk > len(scratch) {
+			chunk = len(scratch)
+		}
+		if _, err := io.ReadFull(r, scratch[:chunk]); err != nil {
+			return err
+		}
+		n -= chunk
+	}
+	return nil
+}
+
+// coalesceBufferedDataFrames merges contiguous DATA frames that are already
+// completely buffered in br into payloadBuf[n:] without blocking on any I/O.
+func coalesceBufferedDataFrames(br *bufio.Reader, payloadBuf []byte, seq uint64, n int) int {
+	if br == nil {
+		return n
+	}
+	for n < len(payloadBuf) && br.Buffered() >= resumeHeaderLen {
+		hdr, err := br.Peek(resumeHeaderLen)
+		if err != nil {
+			break
+		}
+		if hdr[0] != resumeFrameData || hdr[1] != resumeProtoVersion {
+			break
+		}
+		dataLen := binary.BigEndian.Uint32(hdr[2:6])
+		padLen := binary.BigEndian.Uint16(hdr[6:8])
+		nextSeq := binary.BigEndian.Uint64(hdr[8:16])
+		if nextSeq != seq+uint64(n) || dataLen > resumeMaxDataLen {
+			break
+		}
+		if int(dataLen) > len(payloadBuf)-n {
+			break
+		}
+		totalFrame := resumeHeaderLen + int(dataLen) + int(padLen)
+		if totalFrame > br.Buffered() {
+			break
+		}
+		if _, err := br.Discard(resumeHeaderLen); err != nil {
+			break
+		}
+		if dataLen > 0 {
+			if _, err := io.ReadFull(br, payloadBuf[n:n+int(dataLen)]); err != nil {
+				break
+			}
+		}
+		if padLen > 0 {
+			if _, err := br.Discard(int(padLen)); err != nil {
+				break
+			}
+		}
+		n += int(dataLen)
+	}
+	return n
+}
 // readFrame reads one frame, returning its type, seq and data copy (into
 // payloadBuf). Padding is already discarded inside. errResumeEndFrame signals an
 // END control frame.
@@ -288,7 +409,7 @@ func readFrame(r io.Reader, payloadBuf []byte) (typ byte, seq uint64, n int, err
 			return 0, 0, 0, errors.New("resume END frame must not carry data")
 		}
 		if padLen > 0 {
-			if _, err = io.CopyN(io.Discard, r, int64(padLen)); err != nil {
+			if err = discardN(r, int(padLen)); err != nil {
 				return 0, 0, 0, err
 			}
 		}
@@ -304,7 +425,7 @@ func readFrame(r io.Reader, payloadBuf []byte) (typ byte, seq uint64, n int, err
 		return 0, 0, 0, err
 	}
 	if padLen > 0 {
-		if _, err = io.CopyN(io.Discard, r, int64(padLen)); err != nil {
+		if err = discardN(r, int(padLen)); err != nil {
 			return 0, 0, 0, err
 		}
 	}

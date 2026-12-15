@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -202,7 +203,10 @@ type connectionManager struct {
 	backupsEstablished bool
 	closed             bool
 	closeCh            chan struct{}
-	startedAt          time.Time
+	notifyCh           chan struct{} // closed and replaced under m.mu on lane/state changes
+	wakeCh             chan struct{} // cap-1 pulse to wake monitor() immediately
+	startedAt    time.Time
+	masquePinned *atomic.Bool
 }
 
 // newConnectionManager creates the connection manager. sessPrefix generates each lane's distinct session id.
@@ -218,6 +222,22 @@ func newConnectionManager(policy connectionPolicy, cfg clientConfig, reqUrl stri
 		primaries:    make(map[string]*backupLine),
 		lastDial:     make(map[string]time.Time),
 		closeCh:      make(chan struct{}),
+		notifyCh:     make(chan struct{}),
+		wakeCh:       make(chan struct{}, 1),
+	}
+}
+
+func (m *connectionManager) notifyLocked() {
+	if m.notifyCh != nil {
+		close(m.notifyCh)
+	}
+	m.notifyCh = make(chan struct{})
+}
+
+func (m *connectionManager) triggerMonitor() {
+	select {
+	case m.wakeCh <- struct{}{}:
+	default:
 	}
 }
 
@@ -274,19 +294,27 @@ func (m *connectionManager) WaitClient(ctx context.Context, typ string) (*http.C
 					}
 				}
 			case backupFailed:
-				err := bl.Err()
-				m.mu.Unlock()
-				if err == nil {
-					err = errors.New("h2tunnel: transport readiness handshake failed")
+				// If a backup is already alive and ready to be promoted, or if
+				// MASQUE auto-mode pinned h2 after this lane was dialed, don't
+				// fail immediately — let monitor() promote/redial right away.
+				if m.indexOfAliveBackup() < 0 && !m.laneCanDowngradeLocked(bl) {
+					err := bl.Err()
+					m.mu.Unlock()
+					if err == nil {
+						err = errors.New("h2tunnel: transport readiness handshake failed")
+					}
+					return nil, err
 				}
-				return nil, err
 			}
 		}
+		waitCh := m.notifyCh
 		m.mu.Unlock()
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-time.After(connManagerTick):
+		case <-m.closeCh:
+			return nil, net.ErrClosed
+		case <-waitCh:
 		}
 	}
 }
@@ -299,6 +327,7 @@ func (m *connectionManager) WaitAnyClient(ctx context.Context) (*http.Client, er
 			return nil, net.ErrClosed
 		}
 		failed := 0
+		downgradePending := false
 		var firstErr error
 		for _, kind := range m.primaryKinds {
 			line := m.primaries[kind]
@@ -321,13 +350,18 @@ func (m *connectionManager) WaitAnyClient(ctx context.Context) (*http.Client, er
 				}
 				return client, nil
 			case backupFailed:
-				failed++
+				if m.laneCanDowngradeLocked(line) {
+					downgradePending = true
+				} else {
+					failed++
+				}
 				if firstErr == nil {
 					firstErr = line.Err()
 				}
 			}
 		}
-		allFailed := failed == len(m.primaryKinds)
+		allFailed := !downgradePending && failed == len(m.primaryKinds) && m.indexOfAliveBackup() < 0
+		waitCh := m.notifyCh
 		m.mu.Unlock()
 		if allFailed {
 			if firstErr == nil {
@@ -338,7 +372,9 @@ func (m *connectionManager) WaitAnyClient(ctx context.Context) (*http.Client, er
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-time.After(connManagerTick):
+		case <-m.closeCh:
+			return nil, net.ErrClosed
+		case <-waitCh:
 		}
 	}
 }
@@ -351,11 +387,12 @@ func (m *connectionManager) Policy() connectionPolicy { return m.policy }
 func (m *connectionManager) Start() {
 	m.mu.Lock()
 	m.startedAt = time.Now()
-	m.mu.Unlock()
-
 	for _, typ := range m.primaryKinds {
 		m.dialPrimaryLocked(typ)
 	}
+	m.notifyLocked()
+	m.mu.Unlock()
+
 	go m.monitor()
 	if m.policy.BackupCount > 0 {
 		go m.establishBackupsAfterDelay()
@@ -415,8 +452,15 @@ func (m *connectionManager) newLane(netType string) *backupLine {
 		laneCfg.Network = netType
 	}
 	bl := newManagedLine(sessID, roleBackup, netType, laneCfg, m.reqUrl, m.httpClient, lineClient, m.policy.BackoffMaxMissedAcks)
+	bl.state = backupHandshaking
+	bl.masqueWasPinned = m.masquePinned != nil && m.masquePinned.Load()
+	bl.onStateChange = m.triggerMonitor
 	go bl.Start()
 	return bl
+}
+
+func (m *connectionManager) laneCanDowngradeLocked(bl *backupLine) bool {
+	return bl != nil && !bl.masqueWasPinned && m.masquePinned != nil && m.masquePinned.Load()
 }
 
 // establishBackupsAfterDelay dials backups in after establish_interval elapses (out of phase).
@@ -435,9 +479,10 @@ func (m *connectionManager) establishBackupsAfterDelay() {
 		m.dialBackupLocked()
 	}
 	m.backupsEstablished = true
+	m.notifyLocked()
 }
 
-// monitor periodically checks all lane states:
+// monitor periodically checks all lane states and wakes immediately on state changes:
 //   - primary dead -> promote a live backup -> dial a new backup
 //   - backup dead -> remove -> refill
 //   - primary/backup count too low -> top up (throttled by dial intervals)
@@ -448,20 +493,23 @@ func (m *connectionManager) monitor() {
 		select {
 		case <-m.closeCh:
 			return
+		case <-m.wakeCh:
+			m.reconcile(true)
 		case <-t.C:
-			m.reconcile()
+			m.reconcile(false)
 		}
 	}
 }
 
 // reconcile does one pass reconciling primary/backup counts and states.
-func (m *connectionManager) reconcile() {
+func (m *connectionManager) reconcile(forceNotify bool) {
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
 		return
 	}
 	now := time.Now()
+	changed := forceNotify
 	// Lanes to close are collected under m.mu but closed only AFTER releasing it:
 	// bl.close() cancels the keepalive stream context and tears down the transport,
 	// which must not block every other operation (WaitClient, FailPrimary, …) that
@@ -475,24 +523,33 @@ func (m *connectionManager) reconcile() {
 		if !need {
 			continue
 		}
-		if cur != nil {
-			toClose = append(toClose, cur)
-		}
 		// try promoting a live backup to primary
 		if idx := m.indexOfAliveBackup(); idx >= 0 {
+			if cur != nil && !cur.IsClosed() {
+				toClose = append(toClose, cur)
+			}
 			bl := m.backups[idx]
 			m.backups = append(m.backups[:idx], m.backups[idx+1:]...)
 			m.primaries[typ] = bl
+			changed = true
 			continue // refilled by promotion, skip dialing a new primary
 		}
 		// no usable backup -> dial a new primary, respecting the primary dial interval
+		// (except when MASQUE auto-mode pinned h2 after this lane was dialed, where
+		// we immediately dial the h2 fallback).
 		key := "primary:" + typ
-		if m.lastDial[key].Before(now.Add(-m.policy.PrimaryDialInterval)) {
+		if m.laneCanDowngradeLocked(cur) || m.lastDial[key].Before(now.Add(-m.policy.PrimaryDialInterval)) {
+			if cur != nil && !cur.IsClosed() {
+				toClose = append(toClose, cur)
+			}
 			bl := m.newLane(typ)
 			if bl != nil {
 				m.primaries[typ] = bl
 				m.lastDial[key] = now
+				changed = true
 			}
+		} else if cur != nil && !cur.IsClosed() {
+			toClose = append(toClose, cur)
 		}
 	}
 
@@ -501,7 +558,10 @@ func (m *connectionManager) reconcile() {
 	for _, bl := range m.backups {
 		st := bl.State()
 		if st == backupFailed || st == backupIdle || bl.IsClosed() {
-			toClose = append(toClose, bl)
+			if !bl.IsClosed() {
+				toClose = append(toClose, bl)
+			}
+			changed = true
 			continue
 		}
 		kept = append(kept, bl)
@@ -519,8 +579,12 @@ func (m *connectionManager) reconcile() {
 				if !m.dialBackupLocked() {
 					break // backup dial interval not yet reached
 				}
+				changed = true
 			}
 		}
+	}
+	if changed {
+		m.notifyLocked()
 	}
 	m.mu.Unlock()
 	for _, bl := range toClose {
@@ -531,7 +595,7 @@ func (m *connectionManager) reconcile() {
 // indexOfAliveBackup returns the index of a backup with state==backupAlive, or -1.
 func (m *connectionManager) indexOfAliveBackup() int {
 	for i, bl := range m.backups {
-		if bl.State() == backupAlive {
+		if bl.State() == backupAlive && !bl.IsClosed() {
 			return i
 		}
 	}
@@ -581,12 +645,14 @@ func (m *connectionManager) FailPrimary(typ string) {
 	if b, ok := m.primaries[typ]; ok {
 		bl = b
 		delete(m.primaries, typ)
+		m.notifyLocked()
 	}
 	m.mu.Unlock()
 	// Close outside m.mu: bl.close() cancels the keepalive stream and tears down
 	// the transport, which must not serialize with other m.mu holders.
 	if bl != nil {
 		bl.close()
+		m.triggerMonitor()
 	}
 }
 
@@ -609,6 +675,7 @@ func (m *connectionManager) Close() {
 	}
 	m.primaries = nil
 	m.backups = nil
+	m.notifyLocked()
 	m.mu.Unlock()
 	close(m.closeCh)
 	for _, bl := range toClose {

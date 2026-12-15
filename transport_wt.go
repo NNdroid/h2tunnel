@@ -42,14 +42,44 @@ const wtMaxStreamsPerSession = 256
 // =========================================
 
 type wtSessionManager struct {
-	lg      *slog.Logger
-	dialer  *webtransport.Transport
-	reqUrl  string
-	headers http.Header
-	mu      sync.Mutex
-	primary *webtransport.Session
-	backup  *webtransport.Session
-	ctx     context.Context
+	lg            *slog.Logger
+	dialer        *webtransport.Transport
+	reqUrl        string
+	headers       http.Header
+	dialMu        sync.Mutex
+	mu            sync.Mutex
+	primary       *webtransport.Session
+	backup        *webtransport.Session
+	warmingBackup bool
+	closed        bool
+	ctx           context.Context
+}
+
+// Close tears down cached primary/backup WebTransport sessions and the underlying
+// webtransport.Transport so QUIC sockets and goroutines do not linger until idle timeout.
+func (m *wtSessionManager) Close() error {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil
+	}
+	m.closed = true
+	primary := m.primary
+	backup := m.backup
+	m.primary = nil
+	m.backup = nil
+	m.mu.Unlock()
+
+	if primary != nil {
+		_ = primary.CloseWithError(0, "closed")
+	}
+	if backup != nil {
+		_ = backup.CloseWithError(0, "closed")
+	}
+	if m.dialer != nil {
+		return m.dialer.Close()
+	}
+	return nil
 }
 
 // GetSession returns a usable session: the primary if healthy, otherwise the
@@ -60,9 +90,98 @@ type wtSessionManager struct {
 func (m *wtSessionManager) GetSession(ctx context.Context) (*webtransport.Session, error) {
 	// Fast path: primary healthy.
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, net.ErrClosed
+	}
 	if m.primary != nil && m.primary.Context().Err() == nil {
 		primary := m.primary
-		needBackup := m.backup == nil || m.backup.Context().Err() != nil
+		needBackup := !m.warmingBackup && (m.backup == nil || m.backup.Context().Err() != nil)
+		if needBackup {
+			m.warmingBackup = true
+		}
+		m.mu.Unlock()
+		if needBackup {
+			go m.warmupBackup()
+		}
+		return primary, nil
+	}
+
+	// Backup healthy: promote it.
+	if m.backup != nil && m.backup.Context().Err() == nil {
+		m.primary = m.backup
+		m.backup = nil
+		primary := m.primary
+		needBackup := !m.warmingBackup
+		if needBackup {
+			m.warmingBackup = true
+		}
+		m.mu.Unlock()
+		if needBackup {
+			go m.warmupBackup()
+		}
+		lgInfof(m.lg, "[WT Manager] 🔁 primary session dead, switched to backup session")
+		return primary, nil
+	}
+	m.mu.Unlock()
+
+	// Neither: dial now (serialized so concurrent callers share one dial).
+	return m.dialAndInstall(ctx)
+}
+
+func (m *wtSessionManager) warmupBackup() {
+	defer func() {
+		m.mu.Lock()
+		m.warmingBackup = false
+		m.mu.Unlock()
+	}()
+	ctx := m.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	session, err := m.dialSession(ctx)
+	if err != nil {
+		lgDebugf(m.lg, "[WT Manager] ❌ backup session warmup failed: %v", err)
+		return
+	}
+	m.mu.Lock()
+	if m.closed || (m.backup != nil && m.backup.Context().Err() == nil) {
+		m.mu.Unlock()
+		_ = session.CloseWithError(0, "superseded")
+		return
+	}
+	m.backup = session
+	m.mu.Unlock()
+	lgDebugf(m.lg, "[WT Manager] 🔥 backup session warmed up")
+}
+
+func (m *wtSessionManager) dialAndInstall(ctx context.Context) (*webtransport.Session, error) {
+	m.dialMu.Lock()
+	defer m.dialMu.Unlock()
+
+	// Re-check after acquiring dialMu: a concurrent caller or backup promotion
+	// may already have installed a healthy session.
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, net.ErrClosed
+	}
+	if m.primary != nil && m.primary.Context().Err() == nil {
+		primary := m.primary
+		m.mu.Unlock()
+		return primary, nil
+	}
+	if m.backup != nil && m.backup.Context().Err() == nil {
+		m.primary = m.backup
+		m.backup = nil
+		primary := m.primary
+		needBackup := !m.warmingBackup
+		if needBackup {
+			m.warmingBackup = true
+		}
 		m.mu.Unlock()
 		if needBackup {
 			go m.warmupBackup()
@@ -71,43 +190,6 @@ func (m *wtSessionManager) GetSession(ctx context.Context) (*webtransport.Sessio
 	}
 	m.mu.Unlock()
 
-	// Backup healthy: promote it.
-	m.mu.Lock()
-	if m.backup != nil && m.backup.Context().Err() == nil {
-		m.primary = m.backup
-		m.backup = nil
-		primary := m.primary
-		m.mu.Unlock()
-		go m.warmupBackup()
-		lgInfof(m.lg, "[WT Manager] 🔁 primary session dead, switched to backup session")
-		return primary, nil
-	}
-	m.mu.Unlock()
-
-	// Neither: dial now.
-	return m.dialAndInstall(ctx)
-}
-
-func (m *wtSessionManager) warmupBackup() {
-	ctx := m.ctx
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	session, err := m.dialSession(ctx)
-	if err != nil {
-		lgDebugf(m.lg, "[WT Manager] ❌ backup session warmup failed: %v", err)
-		return
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.backup != nil && m.backup.Context().Err() == nil {
-		return
-	}
-	m.backup = session
-	lgDebugf(m.lg, "[WT Manager] 🔥 backup session warmed up")
-}
-
-func (m *wtSessionManager) dialAndInstall(ctx context.Context) (*webtransport.Session, error) {
 	lgDebugf(m.lg, "[WT Manager] 📡 Initiating WebTransport handshake...")
 	start := time.Now()
 	session, err := m.dialSession(ctx)
@@ -116,10 +198,25 @@ func (m *wtSessionManager) dialAndInstall(ctx context.Context) (*webtransport.Se
 		return nil, err
 	}
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		_ = session.CloseWithError(0, "closed")
+		return nil, net.ErrClosed
+	}
+	oldPrimary := m.primary
 	m.primary = session
+	needBackup := !m.warmingBackup && (m.backup == nil || m.backup.Context().Err() != nil)
+	if needBackup {
+		m.warmingBackup = true
+	}
 	m.mu.Unlock()
+	if oldPrimary != nil && oldPrimary != session {
+		_ = oldPrimary.CloseWithError(0, "replaced")
+	}
 	lgInfof(m.lg, "[WT Manager] ✅ Underlying WebTransport session established successfully (duration: %v)", time.Since(start))
-	go m.warmupBackup()
+	if needBackup {
+		go m.warmupBackup()
+	}
 	return session, nil
 }
 
@@ -208,6 +305,7 @@ func executeResumeWTContext(ctx context.Context, localConn net.Conn, cfg clientC
 		}
 		return err
 	}
+	defer wtManager.Close()
 	return executeResumeWTWithManagerContext(ctx, localConn, cfg, wtManager, sessionID, ready, force)
 }
 
@@ -236,7 +334,8 @@ func executeResumeWTWithManagerContext(ctx context.Context, localConn net.Conn, 
 		if ok {
 			return nil // normal end (EOF / peer END)
 		}
-		if err != nil {
+		forced := errors.Is(err, errForcedReconnect)
+		if err != nil && !forced {
 			// Fail-fast on fatal (never-recoverable) errors regardless of
 			// AutoRedial (bad token / policy / protocol version mismatch).
 			if ctx.Err() != nil || isFatalTunnelError(err) || (!cfg.AutoRedial && isPermanentTunnelError(err)) {
@@ -245,10 +344,16 @@ func executeResumeWTWithManagerContext(ctx context.Context, localConn net.Conn, 
 			}
 			lgWarnf(cfg.lg(), "[Resume/WT] ❌ session unrecoverable: %v", err)
 		}
+		if forced {
+			attempt = 1
+		}
 		// Stream died: reopen a new stream with the same session id to resume
-		// (after backoff).
+		// (after backoff unless forced).
 		// Up to +100% jitter to desynchronize a reconnecting fleet (avoid avalanche).
-		delay := resumeRetryDelay(attempt)
+		delay := time.Duration(0)
+		if !forced {
+			delay = resumeRetryDelay(attempt)
+		}
 		lgInfof(cfg.lg(), "[Resume/WT] 🔁 WT stream reopen #%d (resuming same session), waiting %v", attempt, delay)
 		if cfg.stats != nil {
 			cfg.stats.ResumeReconnects.Add(1)
@@ -256,11 +361,13 @@ func executeResumeWTWithManagerContext(ctx context.Context, localConn net.Conn, 
 		if cfg.events != nil {
 			cfg.events.dispatch(ClientEvent{Kind: EventReconnecting, Target: cfg.TargetAddr, Network: NetworkTCP, Transport: cfg.transportValue(), Attempt: attempt, Reason: "stream interrupted"})
 		}
-		select {
-		case <-ctx.Done():
-			notifyReady(ctx.Err())
-			return ctx.Err()
-		case <-time.After(delay):
+		if delay > 0 {
+			select {
+			case <-ctx.Done():
+				notifyReady(ctx.Err())
+				return ctx.Err()
+			case <-time.After(delay):
+			}
 		}
 
 		// Redial exhaustion handling: AutoRedial same as the TCP side.
@@ -380,23 +487,19 @@ func runResumeWTTryContext(parent context.Context, sessionID string, serverUplin
 	// force pulse → cancel the attempt ctx + close the current stream + wake
 	// the sendLoop (WT stream Read does not respond to ctx cancel, it must
 	// be Closed to break the recvLoop).
-	if force != nil {
-		go func() {
-			select {
-			case <-force:
-				lgDebugf(cfg.lg(), "[Resume/WT] 🔌 force pulse: closing current WT stream for immediate redial")
-				cancel()
-				endAttempt()
-				stream.CancelRead(0)
-				stream.CancelWrite(0)
-			case <-ctx.Done():
-				endAttempt()
-				stream.CancelRead(0)
-				stream.CancelWrite(0)
-			}
-		}()
-	}
-	defer stream.Close()
+	var forced atomic.Bool
+	go func() {
+		select {
+		case <-force:
+			forced.Store(true)
+			lgDebugf(cfg.lg(), "[Resume/WT] 🔌 force pulse: closing current WT stream for immediate redial")
+			cancel()
+		case <-ctx.Done():
+		}
+		endAttempt()
+		stream.CancelRead(0)
+		stream.CancelWrite(0)
+	}()
 
 	// ===== layer-B handshake: HANDSHAKE frame payload carries clientDownlink, wait for HANDSHAKE-ACK =====
 	watermark, present, hsErr := wtClientHandshake(stream, cfg, *clientDownlink, cfg.lg())
@@ -436,6 +539,9 @@ func runResumeWTTryContext(parent context.Context, sessionID string, serverUplin
 	}()
 
 	wg.Wait()
+	if forced.Load() && parent.Err() == nil {
+		return false, errForcedReconnect
+	}
 	if ctx.Err() != nil {
 		return false, ctx.Err()
 	}
@@ -454,6 +560,9 @@ func resumeRecvLoopWT(stream io.Reader, localConn net.Conn, clientDownlink *uint
 	payloadBufPtr := getFrameBuf()
 	payloadBuf := *payloadBufPtr
 	defer putFrameBuf(payloadBufPtr)
+	frameReader := getFrameReader(stream)
+	defer putFrameReader(frameReader)
+	stream = frameReader
 	expected := *clientDownlink // the downlink coordinate space is continuous across streams: the first frame seq after reconnect must equal the bytes already received
 	for {
 		typ, seq, n, err := readFrame(stream, payloadBuf)
@@ -480,6 +589,7 @@ func resumeRecvLoopWT(stream io.Reader, localConn net.Conn, clientDownlink *uint
 			*clientDownlink = expected
 			return errGap
 		}
+		n = coalesceBufferedDataFrames(frameReader, payloadBuf, seq, n)
 		// localConn may return a partial write, and neither contract promises a
 		// full write. Advancing the watermark by the frame length anyway would
 		// report bytes the application never received, and the next stream would
@@ -844,8 +954,10 @@ func runWTUDPAttempt(ctx context.Context, cfg clientConfig, stream *webtransport
 		bufPtr := getFrameBuf()
 		buf := *bufPtr
 		defer putFrameBuf(bufPtr)
+		streamReader := getFrameReader(stream)
+		defer putFrameReader(streamReader)
 		for {
-			n, err := readUDPPacket(stream, buf)
+			n, err := readUDPPacket(streamReader, buf)
 			if err != nil {
 				downErr = err
 				over()
@@ -893,6 +1005,7 @@ func runWTUDPDatagramLoop(ctx context.Context, cfg clientConfig, mgr *wtSessionM
 	stream := firstStream
 	var current atomic.Pointer[webtransport.Stream]
 	current.Store(stream)
+	var forcePulse atomic.Bool
 	// force pulse → close the current stream: uplink write failure / downlink
 	// read failure exit together and enter redial immediately.
 	if force != nil {
@@ -900,6 +1013,7 @@ func runWTUDPDatagramLoop(ctx context.Context, cfg clientConfig, mgr *wtSessionM
 			for {
 				select {
 				case <-force:
+					forcePulse.Store(true)
 					if s := current.Load(); s != nil {
 						lgDebugf(cfg.lg(), "[WT-UDP:%s] 🔌 force pulse: closing current stream for immediate redial (server UDP socket retained)", cfg.TargetAddr)
 						_ = s.Close()
@@ -940,7 +1054,8 @@ func runWTUDPDatagramLoop(ctx context.Context, cfg clientConfig, mgr *wtSessionM
 		upErr, downErr := runWTUDPAttempt(ctx, cfg, stream, upstream, packet, done)
 		current.Store(nil)
 		stream = nil
-		if time.Since(readyAt) >= resumeStableInterval {
+		forced := forcePulse.Swap(false)
+		if forced || time.Since(readyAt) >= resumeStableInterval {
 			attempt = 1
 		}
 
@@ -968,7 +1083,7 @@ func runWTUDPDatagramLoop(ctx context.Context, cfg clientConfig, mgr *wtSessionM
 		if cfg.stats != nil {
 			cfg.stats.ResumeReconnects.Add(1)
 		}
-		if !backoffWTUDP(ctx, cfg, done, attempt) {
+		if !forced && !backoffWTUDP(ctx, cfg, done, attempt) {
 			return wtUDPTerminalErr(ctx)
 		}
 	}

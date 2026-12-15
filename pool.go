@@ -9,9 +9,9 @@ import (
 // frameReadAheadBytes sizes the read-ahead wrapper around the resume data
 // plane's body readers. Small frames (16-byte header + payload) and UDP
 // capsules (two-to-three varints each) otherwise cost one pipe hop per
-// io.ReadFull; a bufio.Reader merges them into one body read. Bulk reads
-// (32KiB+) bypass the buffer, so no extra copy is added on the hot path.
-const frameReadAheadBytes = 16 * 1024
+// io.ReadFull; a bufio.Reader merges them into one body read and allows
+// in-memory coalescing of padded records.
+const frameReadAheadBytes = 64 * 1024
 
 // bufioReaderPool pools those wrappers. The wrapped body is exclusively owned
 // by the loop for the wrapper's lifetime (serveResumeDataPlane's request body,

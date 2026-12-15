@@ -91,8 +91,10 @@ type backupLine struct {
 	closeOnce     sync.Once
 	ctxCancel     context.CancelFunc // cancels the handshake request context (called on close to tear down the keepalive stream)
 	lastErr       error
-	keepaliveNs   int64 // heartbeat period in nanoseconds
-	handshakeMs   int   // handshake timeout in milliseconds
+	keepaliveNs     int64 // heartbeat period in nanoseconds
+	handshakeMs     int   // handshake timeout in milliseconds
+	masqueWasPinned bool  // true if masquePinned was already set when this lane was dialed
+	onStateChange   func()
 }
 
 // newManagedLine creates a generic lane executor (primary or backup).
@@ -157,13 +159,34 @@ func (b *backupLine) close() {
 
 func (b *backupLine) setState(s backupLineState) {
 	b.mu.Lock()
+	changed := b.state != s
 	b.state = s
+	cb := b.onStateChange
 	b.mu.Unlock()
+	if changed && cb != nil {
+		cb()
+	}
+}
+
+func (b *backupLine) failWith(err error) {
+	b.mu.Lock()
+	if b.lastErr == nil && err != nil {
+		b.lastErr = err
+	}
+	changed := b.state != backupFailed
+	b.state = backupFailed
+	cb := b.onStateChange
+	b.mu.Unlock()
+	if changed && cb != nil {
+		cb()
+	}
 }
 
 func (b *backupLine) setError(err error) {
 	b.mu.Lock()
-	b.lastErr = err
+	if b.lastErr == nil {
+		b.lastErr = err
+	}
 	b.mu.Unlock()
 }
 
@@ -224,16 +247,49 @@ func (b *backupLine) doHandshake() bool {
 	pr, pw := io.Pipe()
 	ctx, cancel := context.WithCancel(context.Background())
 	b.mu.Lock()
+	if b.IsClosed() {
+		b.mu.Unlock()
+		cancel()
+		_ = pw.Close()
+		return false
+	}
 	b.ctxCancel = cancel
 	b.mu.Unlock()
 
+	success := false
+	defer func() {
+		if !success {
+			_ = pw.Close()
+			cancel()
+		}
+	}()
+
+	// Bound the HTTP dial only when RedialBudget is explicitly configured, and
+	// never shorter than masqueH3ProbeGrace so auto-carrier downgrade can pin h2
+	// before req.Context() is canceled. Layer-B handshake is bounded separately
+	// by b.handshakeMs after 200 OK arrives.
+	var dialStop func()
+	if b.cfg.RedialBudget > 0 {
+		budget := b.cfg.RedialBudget
+		if cfg := b.cfg; cfg.usesMasque() && cfg.MasqueALPN == "" && budget < masqueH3ProbeGrace+time.Second {
+			budget = masqueH3ProbeGrace + time.Second
+		}
+		timer := time.AfterFunc(budget, func() {
+			b.setError(context.DeadlineExceeded)
+			cancel()
+			_ = pw.Close()
+		})
+		dialStop = func() { timer.Stop() }
+		defer timer.Stop()
+	}
+
 	cfg := b.cfg
 	cfg.RoleBackup = b.role == roleBackup
-	req, reqErr := buildResumeRequestChecked(ctx, pr, b.backupID, new(uint64), newResumeClientRingBuf(256), b.reqUrl, cfg)
+	var zeroDownlink uint64
+	req, reqErr := buildResumeRequestChecked(ctx, pr, b.backupID, &zeroDownlink, nil, b.reqUrl, cfg)
 	if reqErr != nil {
 		b.setError(reqErr)
 		lgWarnf(b.cfg.lg(), "[Backup:%s] ❌ failed to build backup credentials: %v", b.backupID, reqErr)
-		pw.Close()
 		return false
 	}
 
@@ -245,53 +301,79 @@ func (b *backupLine) doHandshake() bool {
 	} else {
 		resp, err = client.Do(req)
 	}
+	if dialStop != nil {
+		dialStop()
+	}
 	if err != nil {
 		b.setError(err)
 		lgWarnf(b.cfg.lg(), "[Backup:%s] ❌ backup handshake stream setup failed: %v", b.backupID, err)
-		pw.Close()
 		return false
 	}
 	if resp.StatusCode != http.StatusOK {
 		b.setError(newTunnelHTTPError(resp.StatusCode))
 		lgWarnf(b.cfg.lg(), "[Backup:%s] ❌ backup handshake rejected: HTTP %d", b.backupID, resp.StatusCode)
-		resp.Body.Close()
-		pw.Close()
+		_ = resp.Body.Close()
 		return false
 	}
 	if resp.Header.Get("X-Resume-Ack") != "ok" {
 		b.setError(errors.New("h2tunnel: transport readiness handshake was not acknowledged"))
 		lgWarnf(b.cfg.lg(), "[Backup:%s] ❌ backup handshake not confirmed: %s", b.backupID, resp.Header.Get("X-Resume-Error"))
-		resp.Body.Close()
-		pw.Close()
+		_ = resp.Body.Close()
 		return false
 	}
 
 	// The backup carries no business data, but stream mode still needs a layer-B handshake to prove end-to-end liveness.
 	if !isDatagramCap(cfg) {
+		var hsStop func()
+		if b.handshakeMs > 0 {
+			timer := time.AfterFunc(time.Duration(b.handshakeMs)*time.Millisecond, func() {
+				b.setError(context.DeadlineExceeded)
+				cancel()
+				_ = pw.Close()
+				_ = resp.Body.Close()
+			})
+			hsStop = func() { timer.Stop() }
+			defer timer.Stop()
+		}
 		if err := writeFrame(pw, resumeFrameHandshake, 0, nil, cfg.Padding.paddingFor(resumeHeaderLen)); err != nil {
-			resp.Body.Close()
+			b.setError(err)
+			_ = resp.Body.Close()
 			return false
 		}
-		buf := make([]byte, 64*1024)
-		typ, _, _, err := readFrame(resp.Body, buf)
+		bufPtr := getFrameBuf()
+		typ, _, _, err := readFrame(resp.Body, *bufPtr)
+		putFrameBuf(bufPtr)
+		if hsStop != nil {
+			hsStop()
+		}
 		if err != nil || typ != resumeFrameHandshakeAck {
+			if err != nil {
+				b.setError(err)
+			} else {
+				b.setError(errors.New("h2tunnel: invalid backup layer-B handshake response"))
+			}
 			lgWarnf(b.cfg.lg(), "[Backup:%s] ❌ backup layer-B handshake failed: %v", b.backupID, err)
-			resp.Body.Close()
+			_ = resp.Body.Close()
 			return false
 		}
 	}
-
 	// save the stream reference for heartbeat read/write
 	b.mu.Lock()
+	if b.IsClosed() {
+		b.mu.Unlock()
+		_ = resp.Body.Close()
+		return false
+	}
 	b.pipe = pw
 	b.respBody = resp.Body
 	b.mu.Unlock()
+	success = true
 	lgInfof(b.cfg.lg(), "[Backup:%s] ✅ backup handshake complete, entering KEEPALIVE heartbeat", b.backupID)
 	return true
 }
 
 // keepaliveLoop sends periodic KEEPALIVEs and listens for KEEPALIVE-ACKs.
-// N consecutive misses -> marked dead.
+// N consecutive misses or an immediate stream break -> marked dead.
 func (b *backupLine) keepaliveLoop() {
 	interval := time.Duration(b.keepaliveNs)
 	if interval <= 0 {
@@ -301,17 +383,48 @@ func (b *backupLine) keepaliveLoop() {
 	defer ticker.Stop()
 
 	ackCh := make(chan struct{}, 8)
-	go b.listenKeepaliveAck(ackCh)
+	streamDead := make(chan error, 1)
+	go b.listenKeepaliveAck(ackCh, streamDead)
+
+	defer func() {
+		b.mu.Lock()
+		pw := b.pipe
+		b.pipe = nil
+		body := b.respBody
+		b.respBody = nil
+		cancel := b.ctxCancel
+		b.mu.Unlock()
+		if pw != nil {
+			_ = pw.Close()
+		}
+		if body != nil {
+			_ = body.Close()
+		}
+		if cancel != nil {
+			cancel()
+		}
+	}()
 
 	for {
 		select {
 		case <-b.closeCh:
 			return
+		case err := <-streamDead:
+			if !b.IsClosed() {
+				lgWarnf(b.cfg.lg(), "[Backup:%s] ⚠️ keepalive stream ended (%v), marking lane dead", b.backupID, err)
+				b.failWith(err)
+			}
+			return
 		case <-ackCh:
 			b.mu.Lock()
 			b.missedAcks = 0
+			changed := b.state != backupAlive
 			b.state = backupAlive
+			cb := b.onStateChange
 			b.mu.Unlock()
+			if changed && cb != nil {
+				cb()
+			}
 		case <-ticker.C:
 			b.mu.Lock()
 			pw := b.pipe
@@ -321,39 +434,65 @@ func (b *backupLine) keepaliveLoop() {
 			}
 			if err := writeFrame(pw, resumeFrameKeepalive, 0, nil, b.cfg.Padding.paddingFor(resumeHeaderLen)); err != nil {
 				lgWarnf(b.cfg.lg(), "[Backup:%s] ❌ failed to send KEEPALIVE: %v", b.backupID, err)
+				b.failWith(err)
+				return
 			}
 			// each frame sent counts as one unacked; a received KEEPALIVE-ACK resets it (see listenKeepaliveAck).
 			// maxMissedAcks consecutive unacked marks the lane dead (checkFailure).
 			b.mu.Lock()
 			b.missedAcks++
 			b.mu.Unlock()
-			b.checkFailure()
+			if b.checkFailure() {
+				return
+			}
 		}
 	}
 }
 
 // checkFailure marks the lane dead when consecutive misses exceed the threshold.
-func (b *backupLine) checkFailure() {
+func (b *backupLine) checkFailure() bool {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.missedAcks >= b.maxMissedAcks {
+	dead := b.missedAcks >= b.maxMissedAcks
+	var cb func()
+	if dead {
+		changed := b.state != backupFailed
 		b.state = backupFailed
+		if changed {
+			cb = b.onStateChange
+		}
 		lgWarnf(b.cfg.lg(), "[Backup:%s] ⚠️ %d consecutive missed heartbeats, marking backup dead", b.backupID, b.missedAcks)
 	}
+	b.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
+	return dead
 }
 
 // listenKeepaliveAck reads KEEPALIVE-ACKs and signals ackCh when one arrives.
-func (b *backupLine) listenKeepaliveAck(ackCh chan struct{}) {
-	buf := make([]byte, 64*1024)
-	for {
-		b.mu.Lock()
-		body := b.respBody
-		b.mu.Unlock()
-		if body == nil {
-			return
+func (b *backupLine) listenKeepaliveAck(ackCh chan struct{}, streamDead chan<- error) {
+	b.mu.Lock()
+	body := b.respBody
+	b.mu.Unlock()
+	if body == nil {
+		select {
+		case streamDead <- io.EOF:
+		default:
 		}
-		typ, _, _, err := readFrame(body, buf)
+		return
+	}
+	bufPtr := getFrameBuf()
+	buf := *bufPtr
+	defer putFrameBuf(bufPtr)
+	reader := getFrameReader(body)
+	defer putFrameReader(reader)
+	for {
+		typ, _, _, err := readFrame(reader, buf)
 		if err != nil {
+			select {
+			case streamDead <- err:
+			default:
+			}
 			return // stream ended
 		}
 		if typ == resumeFrameKeepaliveAck {
