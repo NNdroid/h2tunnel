@@ -142,6 +142,14 @@ const weakNetWarmupConvergeRatio = 3
 // rebuild itself: the assertion is survival, not reconnection.
 const weakNetFlapWindow = 3 * time.Second
 
+// weakNetFlapHold is how long the simulator holds packets injected during the
+// black hole. It must outlast weakNetFlapWindow so they are released only after
+// the link is back. Holding instead of dropping matters on the H2 byte-stream
+// leg: dropping a fragment of a TLS record makes the peer report
+// "bad record MAC" and tears down the connection, which is a simulator artifact
+// rather than a tunnel failure.
+const weakNetFlapHold = weakNetFlapWindow + time.Second
+
 // weakNetFlapRecoverTimeout bounds how long the tunnel may take to carry
 // traffic again after the link comes back. Recovery is paced by QUIC's
 // retransmission backoff, which outlives the partition itself, so this needs
@@ -166,11 +174,13 @@ type weakProfile struct {
 	reorder int
 	rateBps int64
 
-	// lossNow, when set, decides per packet whether to drop instead of the
-	// constant `loss` fraction. A fixed fraction can only model a link that is
-	// steady; this is how a test drives the same link from healthy to
-	// black-holed and back while traffic is in flight. Profiles are values, so
-	// the knob carries a closure rather than a second copy of the pipe.
+	// lossNow, when set, decides per packet whether the link is black-holed
+	// instead of using the constant `loss` fraction. A fixed fraction can only
+	// model a steady link; this is how a test drives the same link from healthy
+	// to black-holed and back while traffic is in flight. On a byte-stream leg
+	// the simulator holds those packets rather than dropping them (see
+	// weakNetFlapHold), so the TLS record stream stays intact. Profiles are
+	// values, so the knob carries a closure rather than a second copy of the pipe.
 	lossNow func() bool
 }
 
@@ -355,6 +365,15 @@ func (p *weakNetPipe) schedule(out chan<- stagedPacket) {
 				return
 			}
 			if p.drops() {
+				if p.lossNow != nil {
+					// Byte-stream black hole: hold the packet until the link is
+					// back instead of dropping it. Dropping a fragment corrupts
+					// the TLS record stream on the H2 leg; the sequence should
+					// still advance so restoreOrder cannot wedge on a gap.
+					heap.Push(&h, stagedPacket{seq: seq, at: time.Now().Add(weakNetFlapHold), pkt: pkt})
+					seq++
+					continue
+				}
 				continue
 			}
 			// Stamp before incrementing: restoreOrder looks for sequence 0
